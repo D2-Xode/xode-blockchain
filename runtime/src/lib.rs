@@ -36,6 +36,8 @@ mod benchmarks;
 pub mod configs;
 
 mod genesis_config_presets;
+#[cfg(test)]
+mod migration_tests;
 mod weights;
 
 extern crate alloc;
@@ -204,7 +206,56 @@ pub type Executive = frame_executive::Executive<
 >;
 
 /// One-time runtime migrations. Remove each entry after the upgrade that runs it.
-pub type Migrations = (RemoveXaverNode,);
+pub type Migrations = (RemoveXaverNode, SetNextLocalAssetId);
+
+/// Sets `Assets.NextAssetId` (XIP-Runtime-Hardening H1). From then on `create` and `force_create`
+/// take the next id in sequence, so nobody can pick the id of an asset XODE may bridge later.
+///
+/// The next id is one above the highest id in use at upgrade time, rather than a constant: every
+/// id handed out after it is then free, even if someone creates an asset just before the upgrade.
+/// Does nothing if `NextAssetId` is already set.
+pub struct SetNextLocalAssetId;
+impl frame_support::traits::OnRuntimeUpgrade for SetNextLocalAssetId {
+	fn on_runtime_upgrade() -> Weight {
+		type Instance = configs::TrustBackedAssetsInstance;
+		let db = <Runtime as frame_system::Config>::DbWeight::get();
+		if pallet_assets::NextAssetId::<Runtime, Instance>::exists() {
+			return db.reads(1);
+		}
+		let mut reads = 1u64;
+		let mut highest: Option<u32> = None;
+		for id in pallet_assets::Asset::<Runtime, Instance>::iter_keys() {
+			reads = reads.saturating_add(1);
+			highest = highest.max(Some(id));
+		}
+		match highest.map_or(Some(1), |id| id.checked_add(1)) {
+			Some(next) => {
+				pallet_assets::NextAssetId::<Runtime, Instance>::put(next);
+				log::info!(target: "runtime::migrations", "SetNextLocalAssetId: NextAssetId = {}", next);
+				db.reads_writes(reads, 1)
+			},
+			None => {
+				log::error!(
+					target: "runtime::migrations",
+					"SetNextLocalAssetId: asset id u32::MAX is in use; NextAssetId left unset",
+				);
+				db.reads(reads)
+			},
+		}
+	}
+
+	#[cfg(feature = "try-runtime")]
+	fn post_upgrade(_state: Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
+		type Instance = configs::TrustBackedAssetsInstance;
+		let next = pallet_assets::NextAssetId::<Runtime, Instance>::get()
+			.ok_or(sp_runtime::TryRuntimeError::Other("NextAssetId is not set"))?;
+		frame_support::ensure!(
+			!pallet_assets::Asset::<Runtime, Instance>::contains_key(next),
+			"NextAssetId is already in use"
+		);
+		Ok(())
+	}
+}
 
 /// Removes Xaver node XqCdfT18i46hZUz4a495UWSbTknibTJLAuAYc4oykEAmHbvy2 (it never authored).
 /// Xaver nodes are written to storage only at block 0, so dropping it from `Nodes`
@@ -284,7 +335,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: Cow::Borrowed("xode-runtime"),
 	impl_name: Cow::Borrowed("xode-runtime"),
 	authoring_version: 15,
-	spec_version: 16,
+	spec_version: 17,
 	impl_version: 0,
 	apis: RUNTIME_API_VERSIONS,
 	transaction_version: 1,
@@ -794,14 +845,14 @@ pallet_revive::impl_runtime_apis_plus_revive_traits! (
 	#[cfg(feature = "try-runtime")]
 	impl frame_try_runtime::TryRuntime<Block> for Runtime {
 		fn on_runtime_upgrade(checks: frame_try_runtime::UpgradeCheckSelect) -> (Weight, Weight) {
-			use super::configs::RuntimeBlockWeights;
+			use crate::configs::RuntimeBlockWeights;
 
 			let weight = Executive::try_runtime_upgrade(checks).unwrap();
 			(weight, RuntimeBlockWeights::get().max_block)
 		}
 
 		fn execute_block(
-			block: Block,
+			block: <Block as BlockT>::LazyBlock,
 			state_root_check: bool,
 			signature_check: bool,
 			select: frame_try_runtime::TryStateSelect,

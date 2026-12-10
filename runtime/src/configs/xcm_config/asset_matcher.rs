@@ -1,4 +1,7 @@
 use crate::Balance;
+use super::bridged_assets::{
+    is_bridged, local_id_for_asset_hub, ASSET_HUB_ASSETS_PALLET, ASSET_HUB_PARA_ID, DOT_LOCAL_ID,
+};
 use xcm::latest::prelude::*;
 use xcm_executor::traits::{Error as MatchError, MatchesFungible, MatchesFungibles};
 
@@ -50,9 +53,19 @@ impl MatchesFungibles<u32, Balance> for MultiAssetMatcher {
                 }),
                 fun: Fungibility::Fungible(amount),
             } => match junctions.as_ref() {
-                [Junction::PalletInstance(50), Junction::GeneralIndex(asset_id)] => {
-                    log::trace!(target: "xcm::matches_fungibles", "AssetMatcher: Matched Xode asset → asset_id: {:?}, amount: {:?}", asset_id, amount);
-                    Ok((*asset_id as u32, *amount))
+                // XODE's own assets only. A bridged id here would be XODE claiming to be the
+                // reserve of an asset another chain issues, so it is not matched (H1).
+                [Junction::PalletInstance(50), Junction::GeneralIndex(index)] => {
+                    match u32::try_from(*index) {
+                        Ok(asset_id) if !is_bridged(asset_id) => {
+                            log::trace!(target: "xcm::matches_fungibles", "AssetMatcher: Matched Xode asset → asset_id: {:?}, amount: {:?}", asset_id, amount);
+                            Ok((asset_id, *amount))
+                        }
+                        _ => {
+                            log::trace!(target: "xcm::matches_fungibles", "AssetMatcher: Not a local Xode asset → index: {:?}", index);
+                            Err(MatchError::AssetNotHandled)
+                        }
+                    }
                 }
                 _ => Err(MatchError::AssetNotHandled),
             },
@@ -66,7 +79,7 @@ impl MatchesFungibles<u32, Balance> for MultiAssetMatcher {
                 fun: Fungibility::Fungible(amount),
             } => {
                 log::trace!(target: "xcm::matches_fungibles", "AssetMatcher: Matched Relay Chain native asset: amount = {:?}", amount);
-                Ok((100_000_000, *amount))
+                Ok((DOT_LOCAL_ID, *amount))
             }
 
             // Match a sibling parachain (e.g., AssetHub with ParaId 1000)
@@ -77,16 +90,23 @@ impl MatchesFungibles<u32, Balance> for MultiAssetMatcher {
                 }),
                 fun: Fungibility::Fungible(amount),
             } => match junctions.as_ref() {
-                [Junction::Parachain(1000), Junction::PalletInstance(50), Junction::GeneralIndex(asset_id)] =>
-                {
-                    if *asset_id == 100_000_000 {
-                        log::warn!(target: "xcm::matches_fungibles", "AssetMatcher: Blocked AssetHub asset with DOT ID collision");
-                        return Err(MatchError::AssetNotHandled);
+                // Asset Hub assets on the bridged-asset registry only (H1). Anything else is not
+                // matched, so it is trapped on arrival instead of minted into whatever local asset
+                // has that id.
+                [
+                    Junction::Parachain(ASSET_HUB_PARA_ID),
+                    Junction::PalletInstance(ASSET_HUB_ASSETS_PALLET),
+                    Junction::GeneralIndex(asset_hub_id),
+                ] => match local_id_for_asset_hub(*asset_hub_id) {
+                    Some(asset_id) => {
+                        log::trace!(target: "xcm::matches_fungibles", "AssetMatcher: Matched AssetHub asset → asset_hub_id: {:?}, asset_id: {:?}, amount: {:?}", asset_hub_id, asset_id, amount);
+                        Ok((asset_id, *amount))
                     }
-
-                    log::trace!(target: "xcm::matches_fungibles", "AssetMatcher: Matched AssetHub asset → asset_id: {:?}, amount: {:?}", asset_id, amount);
-                    Ok((*asset_id as u32, *amount))
-                }
+                    None => {
+                        log::warn!(target: "xcm::matches_fungibles", "AssetMatcher: AssetHub asset not on the bridged-asset registry → asset_hub_id: {:?}", asset_hub_id);
+                        Err(MatchError::AssetNotHandled)
+                    }
+                },
                 _ => Err(MatchError::AssetNotHandled),
             },
 
