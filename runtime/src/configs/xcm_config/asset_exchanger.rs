@@ -338,6 +338,194 @@ mod tests {
         });
     }
 
+    /// One-step purchases from Asset Hub (xon-relayer's `xcmSwap.ts`): the buyer's wallet calls
+    /// Asset Hub's XCM precompile with `[SetFeesMode{jit}, TransferReserveAsset{USDT, Xode, xcm}]`,
+    /// and Xode receives `xcm` behind `ReserveAssetDeposited` + `ClearOrigin`.
+    mod asset_hub_purchase {
+        use super::*;
+        use codec::{Decode, Encode};
+        use sp_core::{bytes::from_hex, crypto::Ss58Codec};
+        use xcm::VersionedXcm;
+
+        /// What Asset Hub (Polkadot mainnet, `statemint` 2005002) forwarded to Xode when that
+        /// call was dry-run for 2 USDT, minimum 1 planck, beneficiary `0x5a68…13` (as its
+        /// pallet-revive fallback account), topic 0x11…11. Kept byte for byte: the tests below
+        /// run exactly what Asset Hub sends, and `built_message_matches_asset_hub_bytes` pins
+        /// `purchase()` to it (xon-relayer's encoder is pinned to the same vector).
+        const FORWARDED: &str = "05180104010300a10f043205011f0002127a000a13010300a10f043205011f0002127a000016040d010208000101005a6836c6d4d293f6e5377e6c28054f4171915813eeeeeeeeeeeeeeeeeeeeeeee0f0101010300a10f043205011f000400000004012c1111111111111111111111111111111111111111111111111111111111111111";
+        const TOPIC: [u8; 32] = [0x11; 32];
+        const FEE_COLLECTOR: &str = "5Fqc6tG16FcR4QLwknqs5sb9Pc6pqsNwtwcPh7fNKCaP4DJT";
+        /// 0.01 USDT flat + 7 instructions × 1e9 ref time at 0.01 USDT/s (`weight_trader.rs`).
+        /// xon-relayer quotes with this fee (`XCM_SWAP_FEE`).
+        const EXPECTED_FEE: Balance = 10_070;
+
+        fn buyer() -> AccountId {
+            let mut id = [0xeeu8; 32];
+            id[..20].copy_from_slice(&from_hex("5a6836c6d4d293f6e5377e6c28054f4171915813").unwrap());
+            RawAccountId::new(id)
+        }
+
+        fn fee_collector() -> AccountId {
+            RawAccountId::from_ss58check(FEE_COLLECTOR).unwrap()
+        }
+
+        /// The message Xode receives, built from its parts.
+        fn purchase(usdt: Balance, min_xon: Balance, beneficiary: AccountId, topic: [u8; 32]) -> Xcm<crate::RuntimeCall> {
+            let beneficiary = Location::new(0, [AccountId32 { network: None, id: beneficiary.into() }]);
+            Xcm(alloc::vec![
+                ReserveAssetDeposited((usdt_xcm(), usdt).into()),
+                ClearOrigin,
+                BuyExecution { fees: (usdt_xcm(), usdt).into(), weight_limit: Unlimited },
+                SetAppendix(Xcm(alloc::vec![DepositAsset { assets: Wild(AllCounted(2)), beneficiary }])),
+                ExchangeAsset {
+                    give: Wild(AllOf { id: AssetId(usdt_xcm()), fun: WildFungible }),
+                    want: (xon_xcm(), min_xon).into(),
+                    maximal: true,
+                },
+                SetTopic(topic),
+            ])
+        }
+
+        /// Like `new_ext`, but USDT is set up as on mainnet: sufficient, min balance 0.01 USDT,
+        /// so it can be deposited to an account that holds nothing else.
+        fn mainnet_like_ext() -> TestExternalities {
+            let mut t = frame_system::GenesisConfig::<Runtime>::default().build_storage().unwrap();
+            pallet_balances::GenesisConfig::<Runtime> {
+                balances: alloc::vec![(alice(), 10_000 * UNIT)],
+                ..Default::default()
+            }
+            .assimilate_storage(&mut t)
+            .unwrap();
+            let mut ext = TestExternalities::new(t);
+            ext.execute_with(|| {
+                frame_system::Pallet::<Runtime>::set_block_number(1);
+                // `force_create` needs the council here; the trait skips the origin check.
+                assert_ok!(<Assets as frame_support::traits::fungibles::Create<AccountId>>::create(USDT, alice(), true, 10_000));
+                assert_ok!(Assets::mint(RuntimeOrigin::signed(alice()), USDT.into(), alice().into(), 1_000 * USDT_UNIT));
+                let (xon, usdt) = (alloc::boxed::Box::new(TokenLocation::get()), alloc::boxed::Box::new(usdt_dex()));
+                assert_ok!(AssetConversion::create_pool(RuntimeOrigin::signed(alice()), xon.clone(), usdt.clone()));
+                assert_ok!(AssetConversion::add_liquidity(RuntimeOrigin::signed(alice()), xon, usdt, POOL_XON, POOL_USDT, 1, 1, alice()));
+                frame_system::Pallet::<Runtime>::reset_events();
+            });
+            ext
+        }
+
+        /// Runs `message` as XCMP from Asset Hub, with no weight credit: the real barrier
+        /// (`AllowTopLevelPaidExecutionFrom`) and trader apply. Returns the outcome and the id
+        /// the message ended up with.
+        fn receive(message: Xcm<crate::RuntimeCall>) -> (Outcome, [u8; 32]) {
+            let mut id = [0u8; 32];
+            let outcome = XcmExecutor::<XcmConfig>::prepare_and_execute(
+                asset_hub(), message, &mut id, Weight::MAX, Weight::zero(),
+            );
+            (outcome, id)
+        }
+
+        fn trapped() -> bool {
+            frame_system::Pallet::<Runtime>::events().iter().any(|record| {
+                matches!(record.event, crate::RuntimeEvent::PolkadotXcm(pallet_xcm::Event::AssetsTrapped { .. }))
+            })
+        }
+
+        fn forwarded() -> Xcm<crate::RuntimeCall> {
+            let bytes = from_hex(FORWARDED).unwrap();
+            let versioned = VersionedXcm::<crate::RuntimeCall>::decode(&mut &bytes[..]).unwrap();
+            versioned.try_into().unwrap()
+        }
+
+        #[test]
+        fn built_message_matches_asset_hub_bytes() {
+            let built = VersionedXcm::from(purchase(2 * USDT_UNIT, 1, buyer(), TOPIC));
+            assert_eq!(built.encode(), from_hex(FORWARDED).unwrap());
+        }
+
+        #[test]
+        fn asset_hub_bytes_swap_to_xon_for_a_new_account() {
+            mainnet_like_ext().execute_with(|| {
+                let quote = <XodeAssetExchanger as AssetExchange>::quote_exchange_price(
+                    &(usdt_xcm(), 2 * USDT_UNIT - EXPECTED_FEE).into(), &(xon_xcm(), 1u128).into(), true,
+                ).expect("quote");
+                let quoted_xon = match quote.get(0).unwrap().fun { Fungible(a) => a, _ => unreachable!() };
+                assert_eq!(xon_of(&buyer()), 0);
+
+                let (outcome, id) = receive(forwarded());
+
+                assert!(matches!(outcome, Outcome::Complete { .. }), "{outcome:?}");
+                // The topic Asset Hub was given is the message id on Xode, so the API can find it.
+                assert_eq!(id, TOPIC);
+                assert_eq!(xon_of(&buyer()), quoted_xon);
+                assert_eq!(usdt_of(&buyer()), 0);
+                assert_eq!(usdt_of(&fee_collector()), EXPECTED_FEE);
+                assert!(!trapped());
+            });
+        }
+
+        #[test]
+        fn unmet_minimum_returns_the_usdt_on_xode() {
+            mainnet_like_ext().execute_with(|| {
+                let (outcome, id) = receive(purchase(2 * USDT_UNIT, 1_000 * UNIT, buyer(), TOPIC));
+
+                match outcome {
+                    Outcome::Incomplete { error, .. } => assert_eq!((error.index, error.error), (4, XcmError::NoDeal)),
+                    other => panic!("expected NoDeal at ExchangeAsset, got {other:?}"),
+                }
+                assert_eq!(id, TOPIC);
+                assert_eq!(xon_of(&buyer()), 0);
+                assert_eq!(usdt_of(&buyer()), 2 * USDT_UNIT - EXPECTED_FEE);
+                assert!(!trapped());
+            });
+        }
+
+        #[test]
+        fn paused_swaps_return_the_usdt_on_xode() {
+            mainnet_like_ext().execute_with(|| {
+                let name = |s: &str| -> pallet_tx_pause::PalletNameOf<Runtime> { s.as_bytes().to_vec().try_into().unwrap() };
+                pallet_tx_pause::PausedCalls::<Runtime>::insert((name("AssetConversion"), name("swap_exact_tokens_for_tokens")), ());
+
+                let (outcome, _) = receive(forwarded());
+
+                assert!(matches!(outcome, Outcome::Incomplete { .. }), "{outcome:?}");
+                assert_eq!(usdt_of(&buyer()), 2 * USDT_UNIT - EXPECTED_FEE);
+                assert!(!trapped());
+            });
+        }
+
+        /// The limits xon-relayer enforces before it builds a purchase: within them, a failed
+        /// swap's leftover always reaches the buyer instead of the asset trap.
+        #[test]
+        fn smallest_allowed_purchase_never_traps() {
+            mainnet_like_ext().execute_with(|| {
+                // 0.1 USDT (the API's floor) whose swap fails: 0.08993 USDT comes back, above
+                // USDT's 0.01 minimum balance.
+                let (outcome, _) = receive(purchase(100_000, 1_000 * UNIT, bob(), TOPIC));
+                assert!(matches!(outcome, Outcome::Incomplete { .. }), "{outcome:?}");
+                assert_eq!(usdt_of(&bob()), 100_000 - EXPECTED_FEE);
+                assert!(!trapped());
+
+                // A minimum at XON's existential deposit, to an account with nothing: paid.
+                let ed = <Runtime as pallet_balances::Config>::ExistentialDeposit::get();
+                let fresh = RawAccountId::new([7u8; 32]);
+                let (outcome, _) = receive(purchase(100_000, ed, fresh.clone(), TOPIC));
+                assert!(matches!(outcome, Outcome::Complete { .. }), "{outcome:?}");
+                assert!(xon_of(&fresh) >= ed);
+                assert!(!trapped());
+            });
+        }
+
+        /// Why the API has those limits: a failed swap whose leftover is under USDT's minimum
+        /// balance can't be deposited, and the executor drops it - not even the asset trap
+        /// keeps it.
+        #[test]
+        fn leftover_below_min_balance_is_lost() {
+            mainnet_like_ext().execute_with(|| {
+                let (outcome, _) = receive(purchase(EXPECTED_FEE + 5_000, 1_000 * UNIT, bob(), TOPIC));
+                assert!(matches!(outcome, Outcome::Incomplete { .. }), "{outcome:?}");
+                assert_eq!(usdt_of(&bob()), 0);
+                assert!(!trapped());
+            });
+        }
+    }
+
     #[test]
     fn dex_pallet_names_match_tx_pause_keys() {
         // Guards the byte strings in `GatedAssetExchanger` against renames.
